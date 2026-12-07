@@ -1,0 +1,791 @@
+diff --git a/packages/element/src/frame.ts b/packages/element/src/frame.ts
+index 2cd786531..c02113e58 100644
+--- a/packages/element/src/frame.ts
++++ b/packages/element/src/frame.ts
+@@ -160,6 +160,18 @@ export const normalizeFrameAutoLayoutHug = (
+   };
+ };
+ 
++const frameItemAlignment = (
++  item: FrameAutoLayoutItem,
++  axis: "x" | "y",
++  fallback: "start" | "center" | "end",
++) =>
++  item.elements
++    .map((element) => element.customData?.shengoFrameItemAlignment?.[axis])
++    .find(
++      (value): value is "start" | "center" | "end" =>
++        value === "start" || value === "center" || value === "end",
++    ) ?? fallback;
++
+ const alignmentOffset = (align: "start" | "center" | "end", extra: number) => {
+   if (extra <= 0) {
+     return 0;
+@@ -1349,14 +1361,20 @@ export const layoutFrameChildren = (
+       direction === "vertical"
+         ? frame.x +
+           padding.horizontal +
+-          alignmentOffset(axes.horizontal, innerWidth - metric.width)
++          alignmentOffset(
++            frameItemAlignment(metric.item, "x", axes.horizontal),
++            innerWidth - metric.width,
++          )
+         : cursorX;
+     const targetY1 =
+       direction === "horizontal"
+         ? frame.y +
+           titleHeight +
+           padding.vertical +
+-          alignmentOffset(axes.vertical, innerHeight - metric.height)
++          alignmentOffset(
++            frameItemAlignment(metric.item, "y", axes.vertical),
++            innerHeight - metric.height,
++          )
+         : cursorY;
+     applyLayoutItemDelta(
+       metric.item,
+diff --git a/packages/element/src/index.ts b/packages/element/src/index.ts
+index e30ba2b3b..ee5ea76c6 100644
+--- a/packages/element/src/index.ts
++++ b/packages/element/src/index.ts
+@@ -97,6 +97,7 @@ export * from "./store";
+ export * from "./textElement";
+ export * from "./textMeasurements";
+ export * from "./textWrapping";
++export * from "./whiteboardRichText";
+ export * from "./transform";
+ export * from "./transformHandles";
+ export * from "./typeChecks";
+diff --git a/packages/element/src/newElement.ts b/packages/element/src/newElement.ts
+index 0d3d02992..df743c7bd 100644
+--- a/packages/element/src/newElement.ts
++++ b/packages/element/src/newElement.ts
+@@ -25,7 +25,8 @@ import {
+ } from "./bounds";
+ import { newElementWith } from "./mutateElement";
+ import { getBoundTextMaxWidth } from "./textElement";
+-import { normalizeText, measureText } from "./textMeasurements";
++import { normalizeText, measureText, getTextWidth } from "./textMeasurements";
++import { measureRichTextWidth } from "./whiteboardRichText";
+ import { wrapText } from "./textWrapping";
+ 
+ import { isLineElement } from "./typeChecks";
+@@ -411,6 +412,13 @@ const getAdjustedDimensions = (
+     getFontString(element),
+     element.lineHeight,
+   );
++  nextWidth = measureRichTextWidth(
++    element,
++    nextText,
++    getFontString(element),
++    getTextWidth,
++    nextWidth,
++  );
+ 
+   // wrapped text
+   if (!element.autoResize) {
+diff --git a/packages/element/src/renderElement.ts b/packages/element/src/renderElement.ts
+index 13d3859cf..bfc222d59 100644
+--- a/packages/element/src/renderElement.ts
++++ b/packages/element/src/renderElement.ts
+@@ -52,6 +52,7 @@ import {
+   getBoundTextMaxWidth,
+ } from "./textElement";
+ import { getLineHeightInPx } from "./textMeasurements";
++import { paintRichTextLine, richTextLines } from "./whiteboardRichText";
+ import {
+   isTextElement,
+   isLinearElement,
+@@ -562,10 +563,25 @@ const drawElementOnCanvas = (
+           element.fontSize,
+           lineHeightPx,
+         );
++        const shengoRichLines = richTextLines(
++          element.originalText ?? element.text,
++          element.text,
++          element.customData,
++        );
+ 
+         for (let index = 0; index < lines.length; index++) {
+           const line = lines[index];
+           const baseline = index * lineHeightPx + verticalOffset;
++          if (shengoRichLines?.[index]) {
++            paintRichTextLine(
++              context,
++              shengoRichLines[index],
++              horizontalOffset,
++              baseline,
++              element.fontSize,
++            );
++            continue;
++          }
+           context.fillText(
+             line,
+             horizontalOffset,
+diff --git a/packages/element/src/textElement.ts b/packages/element/src/textElement.ts
+index 7cfed87d7..7b78a6b11 100644
+--- a/packages/element/src/textElement.ts
++++ b/packages/element/src/textElement.ts
+@@ -20,7 +20,8 @@ import {
+ } from "./containerCache";
+ import { LinearElementEditor } from "./linearElementEditor";
+ 
+-import { measureText } from "./textMeasurements";
++import { measureText, getTextWidth } from "./textMeasurements";
++import { measureRichTextWidth } from "./whiteboardRichText";
+ import { wrapText } from "./textWrapping";
+ import {
+   isBoundToContainer,
+@@ -90,6 +91,13 @@ export const redrawTextBoundingBox = (
+     getFontString(textElement),
+     textElement.lineHeight,
+   );
++  metrics.width = measureRichTextWidth(
++    textElement,
++    boundTextUpdates.text,
++    getFontString(textElement),
++    getTextWidth,
++    metrics.width,
++  );
+ 
+   // Note: only update width for unwrapped text and bound texts (which always have autoResize set to true)
+   if (textElement.autoResize) {
+diff --git a/packages/element/src/whiteboardRichText.ts b/packages/element/src/whiteboardRichText.ts
+new file mode 100644
+index 000000000..3bbacf0b1
+--- /dev/null
++++ b/packages/element/src/whiteboardRichText.ts
+@@ -0,0 +1,545 @@
++import { getTextWidth } from "./textMeasurements";
++
++import type { FontString } from "./types";
++
++const key = "shengoRichText";
++const marks: Record<string, [string, number]> = {
++  textBold: ["shengoTextBold", 1],
++  textItalic: ["shengoTextItalic", 2],
++  textUnderline: ["shengoTextUnderline", 4],
++  textStrikethrough: ["shengoTextStrikethrough", 8],
++};
++
++type CustomData = Record<string, any> | null | undefined;
++type RichRun = { text: string; mask: number };
++type Formatting = {
++  masks: number[];
++  lists: (string | null)[];
++  legacyList: string | null;
++};
++
++function readFormatting(text: string, customData: CustomData): Formatting {
++  const saved = customData?.[key];
++  const base = Object.values(marks).reduce(
++    (mask, [legacyKey, bit]) =>
++      customData?.[legacyKey] === true ? mask | bit : mask,
++    0,
++  );
++  if (
++    !saved ||
++    typeof saved.source !== "string" ||
++    !Array.isArray(saved.runs)
++  ) {
++    return {
++      masks: Array(text.length).fill(base),
++      lists: Array(text.split("\n").length).fill(
++        customData?.shengoTextList ?? null,
++      ),
++      legacyList: customData?.shengoTextList ?? null,
++    };
++  }
++
++  const previous = saved.source as string;
++  const masks: number[] = Array(previous.length).fill(base);
++  for (const run of saved.runs) {
++    if (Array.isArray(run) && run.length === 3 && run.every(Number.isInteger)) {
++      masks.fill(run[2] & 15, run[0], run[1]);
++    }
++  }
++  const legacyList = customData?.shengoTextList ?? null;
++  const previousLists = Array.isArray(saved.lists) ? saved.lists : null;
++  if (previous === text) {
++    return {
++      masks,
++      lists: previousLists ?? Array(text.split("\n").length).fill(legacyList),
++      legacyList,
++    };
++  }
++
++  // Rebase formatting when the plain-text editor or a linked record changes the label.
++  let start = 0;
++  while (
++    start < previous.length &&
++    start < text.length &&
++    previous[start] === text[start]
++  ) {
++    start++;
++  }
++  let previousEnd = previous.length;
++  let nextEnd = text.length;
++  while (
++    previousEnd > start &&
++    nextEnd > start &&
++    previous[previousEnd - 1] === text[nextEnd - 1]
++  ) {
++    previousEnd--;
++    nextEnd--;
++  }
++  const precedingLines = text.slice(0, start).split("\n").length - 1;
++  const removedLines =
++    previous.slice(start, previousEnd).split("\n").length - 1;
++  const insertedLines = text.slice(start, nextEnd).split("\n").length - 1;
++  const lists: (string | null)[] = previousLists
++    ? [...previousLists]
++    : Array(previous.split("\n").length).fill(legacyList);
++  lists.splice(
++    precedingLines + 1,
++    removedLines,
++    ...Array(insertedLines).fill(lists[precedingLines] ?? null),
++  );
++  return {
++    masks: [
++      ...masks.slice(0, start),
++      ...Array(nextEnd - start).fill(masks[start] ?? masks[start - 1] ?? base),
++      ...masks.slice(previousEnd),
++    ],
++    lists,
++    legacyList,
++  };
++}
++
++function bounds(text: string, selection?: { start: number; end: number }) {
++  if (!selection || selection.start === selection.end) {
++    return [0, text.length] as const;
++  }
++  return [
++    Math.min(selection.start, text.length),
++    Math.min(selection.end, text.length),
++  ] as const;
++}
++
++function lineBounds(text: string, start: number, end: number) {
++  const first = text.slice(0, start).split("\n").length - 1;
++  const last =
++    text
++      .slice(0, end > start && text[end - 1] === "\n" ? end - 1 : end)
++      .split("\n").length - 1;
++  return [first, last + 1] as const;
++}
++
++export function formatWhiteboardText(
++  text: string,
++  customData: CustomData,
++  updates: Record<string, boolean | string | null | undefined>,
++  selection?: { start: number; end: number },
++) {
++  const format = readFormatting(text, customData);
++  const [start, end] = bounds(text, selection);
++  const nextCustomData = { ...customData };
++  for (const [property, [legacyKey, bit]] of Object.entries(marks)) {
++    delete nextCustomData[legacyKey];
++    const enabled = updates[property];
++    if (enabled === undefined) {
++      continue;
++    }
++    for (let i = start; i < end; i++) {
++      format.masks[i] = enabled
++        ? format.masks[i] | bit
++        : format.masks[i] & ~bit;
++    }
++  }
++
++  if (updates.textList !== undefined) {
++    const [first, last] = lineBounds(text, start, end);
++    format.lists.fill(updates.textList as string | null, first, last);
++    if (format.legacyList) {
++      // Older boards kept the list markers in the text itself.
++      let offset = 0;
++      const nextMasks: number[] = [];
++      text = text
++        .split("\n")
++        .map((line, index) => {
++          const prefix = format.legacyList === "bullet" ? /^• / : /^\d+\. /;
++          const length = line.match(prefix)?.[0].length ?? 0;
++          nextMasks.push(
++            ...format.masks.slice(offset + length, offset + line.length),
++          );
++          if (index < format.lists.length - 1) {
++            nextMasks.push(format.masks[offset + line.length]);
++          }
++          offset += line.length + 1;
++          return line.slice(length);
++        })
++        .join("\n");
++      format.masks = nextMasks;
++      delete nextCustomData.shengoTextList;
++    }
++  }
++  const runs: number[][] = [];
++  for (let i = 0; i < format.masks.length; ) {
++    const mask = format.masks[i];
++    let runEnd = i + 1;
++    while (runEnd < format.masks.length && format.masks[runEnd] === mask) {
++      runEnd++;
++    }
++    if (mask) {
++      runs.push([i, runEnd, mask]);
++    }
++    i = runEnd;
++  }
++  const lists = nextCustomData.shengoTextList ? null : format.lists;
++  nextCustomData[key] = { source: text, runs, lists };
++  return { text, customData: nextCustomData };
++}
++
++function runsForLine(line: string, offset: number, masks: number[]): RichRun[] {
++  const runs: RichRun[] = [];
++  for (let index = 0; index < line.length; index++) {
++    const mask = masks[offset + index] ?? 0;
++    const last = runs.at(-1);
++    if (last?.mask === mask) {
++      last.text += line[index];
++    } else {
++      runs.push({ text: line[index], mask });
++    }
++  }
++  return runs;
++}
++
++export function rebaseWhiteboardFormatting(
++  text: string,
++  customData: CustomData,
++) {
++  if (!customData?.[key] || customData[key].source === text) {
++    return customData;
++  }
++  return formatWhiteboardText(text, customData, {}).customData;
++}
++
++export function rebaseRichTextEditor(
++  scene: {
++    getElement: (id: string) => { customData?: Record<string, any> } | null;
++    mutateElement: (element: any, updates: any, options?: any) => void;
++  },
++  id: string,
++  text: string,
++) {
++  const element = scene.getElement(id);
++  const customData = rebaseWhiteboardFormatting(text, element?.customData);
++  if (element && customData && customData !== element.customData) {
++    scene.mutateElement(element, { customData }, { informMutation: false });
++  }
++}
++
++export function richTextLines(
++  source: string,
++  display: string,
++  customData: CustomData,
++): RichRun[][] | null {
++  if (!customData?.[key]) {
++    return null;
++  }
++  const { masks, lists } = readFormatting(source, customData);
++  if (
++    !masks.some(Boolean) &&
++    (!lists.some(Boolean) || customData.shengoTextList)
++  ) {
++    return null;
++  }
++  let offset = 0;
++  let paragraph = 0;
++  let itemNumber = 0;
++  let firstLine = true;
++  return display
++    .replace(/\r\n?/g, "\n")
++    .split("\n")
++    .map((line) => {
++      const match = source.indexOf(line, offset);
++      if (match >= offset && !source.slice(offset, match).includes("\n")) {
++        offset = match;
++      }
++      const runs = runsForLine(line, offset, masks);
++      if (firstLine && !customData.shengoTextList) {
++        if (lists[paragraph] === "number") {
++          runs.unshift({ text: `${++itemNumber}.\u00a0`, mask: 0 });
++        } else {
++          itemNumber = 0;
++          if (lists[paragraph] === "bullet") {
++            runs.unshift({ text: "•\u00a0", mask: 0 });
++          }
++        }
++      }
++      offset += line.length;
++      const hardBreak = source.slice(offset).match(/^[ \t]*\n/);
++      firstLine = Boolean(hardBreak);
++      if (firstLine && hardBreak) {
++        offset += hardBreak[0].length;
++        paragraph++;
++      }
++      return runs;
++    });
++}
++
++export function richTextSpanStyle(mask: number) {
++  return {
++    fontWeight: mask & 1 ? "700" : "400",
++    fontStyle: mask & 2 ? "italic" : "normal",
++    textDecoration:
++      [mask & 4 ? "underline" : "", mask & 8 ? "line-through" : ""]
++        .filter(Boolean)
++        .join(" ") || "none",
++  };
++}
++
++function richFont(font: string, mask: number): FontString {
++  const base = font.replace(
++    /^(?:(?:italic|oblique|bold|[1-9]00|normal)\s+)*/i,
++    "",
++  );
++  return `${mask & 2 ? "italic " : ""}${
++    mask & 1 ? "700 " : ""
++  }${base}` as FontString;
++}
++
++export function measureRichTextWidth(
++  element: { originalText?: string; customData?: Record<string, any> },
++  display: string,
++  font: string,
++  measure: typeof getTextWidth,
++  fallback: number,
++) {
++  const lines = richTextLines(
++    element.originalText ?? display,
++    display,
++    element.customData,
++  );
++  if (!lines) {
++    return fallback;
++  }
++  return Math.max(
++    ...lines.map((runs) =>
++      runs.reduce(
++        (width, { text, mask }) => width + measure(text, richFont(font, mask)),
++        0,
++      ),
++    ),
++  );
++}
++
++export function paintRichTextLine(
++  context: CanvasRenderingContext2D,
++  runs: RichRun[],
++  anchor: number,
++  baseline: number,
++  fontSize: number,
++) {
++  const font = context.font;
++  const widths = runs.map(({ text, mask }) => {
++    context.font = richFont(font, mask);
++    return context.measureText(text).width;
++  });
++  const width = widths.reduce((sum, value) => sum + value, 0);
++  context.save();
++  const rtl = context.canvas.getAttribute("dir") === "rtl";
++  let x =
++    anchor -
++    (context.textAlign === "center"
++      ? width / 2
++      : context.textAlign === "right"
++      ? width
++      : 0);
++  if (rtl) {
++    x += width;
++  }
++  context.textAlign = rtl ? "right" : "left";
++  context.lineWidth = Math.max(1, fontSize / 16);
++  context.strokeStyle = context.fillStyle;
++  runs.forEach(({ text, mask }, index) => {
++    context.font = richFont(font, mask);
++    context.fillText(text, x, baseline);
++    const end = x + (rtl ? -widths[index] : widths[index]);
++    if (mask & 12) {
++      context.beginPath();
++      for (const y of [
++        mask & 4 ? baseline + Math.max(2, fontSize * 0.08) : null,
++        mask & 8 ? baseline - fontSize * 0.3 : null,
++      ]) {
++        if (y === null) {
++          continue;
++        }
++        context.moveTo(x, y);
++        context.lineTo(end, y);
++      }
++      context.stroke();
++    }
++    x = end;
++  });
++  context.restore();
++  context.font = font;
++}
++
++export function applyRichSvgText(
++  node: SVGTextElement,
++  runs: RichRun[] | null | undefined,
++) {
++  if (!runs) {
++    return;
++  }
++  node.textContent = "";
++  for (const { text, mask } of runs) {
++    const span = node.ownerDocument.createElementNS(node.namespaceURI, "tspan");
++    const style = richTextSpanStyle(mask);
++    span.setAttribute("font-weight", style.fontWeight);
++    span.setAttribute("font-style", style.fontStyle);
++    span.setAttribute("text-decoration", style.textDecoration);
++    span.textContent = text;
++    node.append(span);
++  }
++}
++
++export function renderRichFrameName(
++  jsx: (
++    type: string,
++    props: {
++      key: string;
++      style: ReturnType<typeof richTextSpanStyle>;
++      children: string;
++    },
++  ) => any,
++  name: string,
++  customData: CustomData,
++): string | any[] {
++  const lines = richTextLines(name, name, customData);
++  if (!lines) {
++    return name;
++  }
++  return lines.flatMap((runs, line) => [
++    ...(line === 0 ? [] : ["\n"]),
++    ...runs.map(({ text, mask }, index) =>
++      jsx("span", {
++        key: `${line}-${index}`,
++        style: richTextSpanStyle(mask),
++        children: text,
++      }),
++    ),
++  ]);
++}
++
++type EditorEntry = {
++  mirror: HTMLDivElement;
++  color: string;
++  syncScroll: () => void;
++  value?: string;
++  format?: unknown;
++  legacyList?: unknown;
++  lines?: RichRun[][] | null;
++};
++
++const editors = new WeakMap<
++  HTMLInputElement | HTMLTextAreaElement,
++  EditorEntry
++>();
++
++export function removeRichTextEditor(
++  input: HTMLInputElement | HTMLTextAreaElement,
++) {
++  const entry = editors.get(input);
++  if (!entry) {
++    return;
++  }
++  entry.mirror.remove();
++  input.removeEventListener("scroll", entry.syncScroll);
++  if (input.style.color === "transparent") {
++    input.style.color = entry.color;
++  }
++  input.style.caretColor = "";
++  editors.delete(input);
++}
++
++export function syncRichTextEditor(
++  input: HTMLInputElement | HTMLTextAreaElement,
++  element: { customData?: Record<string, any> },
++) {
++  let entry = editors.get(input);
++  const format = element.customData?.[key];
++  const legacyList = element.customData?.shengoTextList;
++  const cached = Boolean(
++    entry &&
++      entry.value === input.value &&
++      entry.format === format &&
++      entry.legacyList === legacyList,
++  );
++  const lines =
++    entry && cached
++      ? entry.lines
++      : richTextLines(input.value, input.value, element.customData);
++  if (!lines) {
++    removeRichTextEditor(input);
++    return;
++  }
++  if (!input.isConnected) {
++    queueMicrotask(() => {
++      if (input.isConnected) {
++        syncRichTextEditor(input, element);
++      }
++    });
++    return;
++  }
++
++  if (!entry) {
++    const mirror = input.ownerDocument.createElement("div");
++    mirror.setAttribute("aria-hidden", "true");
++    mirror.dataset.whiteboardRichTextMirror = "true";
++    input.before(mirror);
++    const syncScroll = () => {
++      mirror.scrollTop = input.scrollTop;
++      mirror.scrollLeft = input.scrollLeft;
++    };
++    input.addEventListener("scroll", syncScroll);
++    entry = { mirror, color: "", syncScroll };
++    editors.set(input, entry);
++  }
++  const { mirror } = entry;
++  const style = input.style;
++  if (style.color !== "transparent") {
++    entry.color = style.color;
++  }
++  for (const property of [
++    "position",
++    "left",
++    "top",
++    "width",
++    "height",
++    "maxHeight",
++    "padding",
++    "margin",
++    "font",
++    "lineHeight",
++    "whiteSpace",
++    "wordBreak",
++    "textAlign",
++    "transform",
++    "transformOrigin",
++    "opacity",
++    "zIndex",
++    "boxSizing",
++    "direction",
++    "letterSpacing",
++  ] as const) {
++    mirror.style[property] = style[property];
++  }
++  Object.assign(mirror.style, {
++    color: entry.color,
++    pointerEvents: "none",
++    overflow: "hidden",
++    whiteSpace: style.whiteSpace || "pre",
++  });
++  mirror.dir = input.dir || "auto";
++  if (!cached) {
++    mirror.replaceChildren(
++      ...lines.flatMap((runs, line) => [
++        ...(line === 0 ? [] : ["\n"]),
++        ...runs.map(({ text, mask }) => {
++          const span = input.ownerDocument.createElement("span");
++          Object.assign(span.style, richTextSpanStyle(mask));
++          span.textContent = text;
++          return span;
++        }),
++      ]),
++    );
++    Object.assign(entry, { value: input.value, format, legacyList, lines });
++  }
++  entry.syncScroll();
++  input.style.caretColor = entry.color;
++  input.style.color = "transparent";
++}
+diff --git a/packages/excalidraw/components/App.tsx b/packages/excalidraw/components/App.tsx
+index 2c5aba6b9..38fcb6548 100644
+--- a/packages/excalidraw/components/App.tsx
++++ b/packages/excalidraw/components/App.tsx
+@@ -292,6 +292,7 @@ import {
+   layoutFrameChildren,
+   updateBoundElementsAfterAutoLayout,
+   normalizeFrameAutoLayoutHug,
++  renderRichFrameName,
+ } from "@excalidraw/element";
+ 
+ import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
+@@ -2326,7 +2327,7 @@ class App extends React.Component<AppProps, AppState> {
+               overflow: "hidden",
+             }}
+           >
+-            {frameName}
++            {renderRichFrameName(React.createElement, frameName, f.customData)}
+           </span>
+         );
+       }
+diff --git a/packages/excalidraw/renderer/staticSvgScene.ts b/packages/excalidraw/renderer/staticSvgScene.ts
+index 3a5ed59ed..06a6d81bc 100644
+--- a/packages/excalidraw/renderer/staticSvgScene.ts
++++ b/packages/excalidraw/renderer/staticSvgScene.ts
+@@ -21,6 +21,7 @@ import {
+ import { LinearElementEditor } from "@excalidraw/element";
+ import { getBoundTextElement, getContainerElement } from "@excalidraw/element";
+ import { getLineHeightInPx } from "@excalidraw/element";
++import { applyRichSvgText, richTextLines } from "@excalidraw/element";
+ import {
+   isArrowElement,
+   isFrameLikeElement,
+@@ -692,6 +693,14 @@ const renderElementToSvg = (
+           text.setAttribute("style", "white-space: pre;");
+           text.setAttribute("direction", direction);
+           text.setAttribute("dominant-baseline", "alphabetic");
++          applyRichSvgText(
++            text,
++            richTextLines(
++              element.originalText ?? element.text,
++              element.text,
++              element.customData,
++            )?.[i],
++          );
+           node.appendChild(text);
+         }
+ 
+diff --git a/packages/excalidraw/wysiwyg/textWysiwyg.tsx b/packages/excalidraw/wysiwyg/textWysiwyg.tsx
+index c74e75e8f..00e260ad0 100644
+--- a/packages/excalidraw/wysiwyg/textWysiwyg.tsx
++++ b/packages/excalidraw/wysiwyg/textWysiwyg.tsx
+@@ -40,6 +40,11 @@ import { getLineHeightInPx } from "@excalidraw/element";
+ import { getLineWidth } from "@excalidraw/element";
+ import { normalizeText } from "@excalidraw/element";
+ import { wrapText } from "@excalidraw/element";
++import {
++  rebaseRichTextEditor,
++  removeRichTextEditor,
++  syncRichTextEditor,
++} from "@excalidraw/element";
+ import { getWrappedTextLines } from "@excalidraw/element";
+ import {
+   isArrowElement,
+@@ -433,6 +438,7 @@ export const textWysiwyg = ({
+         y: coordY,
+       };
+       editable.scrollTop = 0;
++      syncRichTextEditor(editable, updatedTextElement);
+       // For some reason updating font attribute doesn't set font family
+       // hence updating font family explicitly for test environment
+       if (isTestEnv()) {
+@@ -643,6 +649,7 @@ export const textWysiwyg = ({
+         editable.selectionStart = selectionStart;
+         editable.selectionEnd = selectionStart;
+       }
++      rebaseRichTextEditor(app.scene, element.id, editable.value);
+       onChange(editable.value);
+     };
+   }
+@@ -879,6 +886,7 @@ export const textWysiwyg = ({
+     unsubOnChange();
+     unbindOnScroll();
+ 
++    removeRichTextEditor(editable);
+     editable.remove();
+   };
+ 
